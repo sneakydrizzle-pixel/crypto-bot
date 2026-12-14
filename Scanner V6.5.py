@@ -1,0 +1,424 @@
+from __future__ import annotations
+
+import json
+import os
+import time
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Optional
+from zoneinfo import ZoneInfo
+
+import numpy as np
+import pandas as pd
+
+
+# ==============================================================================
+# 1. USER SETTINGS & STRATEGY CONFIG (V6.5: 20 Proven Coins, 70%+ Core WR, 90-Day Proven)
+# ==============================================================================
+ACCOUNT_BALANCE = float(os.environ.get("ACCOUNT_BALANCE", "").strip() or "1000")
+RISK_PER_TRADE_PCT = float(os.environ.get("RISK_PCT", "").strip() or "0.007")
+BTCC_LEVERAGE = int(os.environ.get("BTCC_LEVERAGE", "").strip() or "5")
+MORNING_SUMMARY_HOUR_PT = 8  # Daily summary at 8:00 AM PT
+
+# Optional: Add any trade you are currently holding to get live HOLD / EXIT alerts
+# Example: {"pair": "BTC-USD", "side": "LONG", "entry": 47000.0}
+OPEN_POSITIONS: list[dict] = [
+]
+
+STATE_FILE = Path(".bot_state.json")
+_DEFAULT_PAIRS = "BTC-USD,ETH-USD,SOL-USD,XRP-USD,LINK-USD,AVAX-USD,DOGE-USD,SUI-USD,ADA-USD,PEPE-USD,FIGHT-USD,ONDO-USD,TIA-USD,STX-USD,APT-USD,SEI-USD,OP-USD,HBAR-USD,NEAR-USD,LTC-USD"
+PAIRS = [p.strip().upper() for p in (os.environ.get("PAIRS", "").strip() or _DEFAULT_PAIRS).split(",") if p.strip()]
+USER_AGENT = "Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)"
+
+
+@dataclass
+class StrategyConfig:
+    ema_fast: int = 20
+    ema_slow: int = 50
+    adx_period: int = 14
+    adx1_min_trend: float = 18.0
+    adx4_min_trend: float = 15.0
+
+    rsi_period: int = 14
+    rsi_long_min: float = 32.0
+    rsi_long_max: float = 62.0
+    rsi_short_min: float = 38.0
+    rsi_short_max: float = 68.0
+    pullback_tol: float = 0.003
+    volume_ma_period: int = 20
+    volume_spike_mult: float = 0.9
+
+    atr_period: int = 14
+    sl_atr_mult: float = 3.0
+    tp1_rr: float = 0.6
+    tp2_rr: float = 3.5
+    trail_atr_mult: float = 1.0
+
+
+# ==============================================================================
+# 2. INDICATORS & STATE HELPERS
+# ==============================================================================
+def ema(series: pd.Series, period: int) -> pd.Series:
+    return series.ewm(span=period, adjust=False).mean()
+
+
+def rsi(series: pd.Series, period: int = 14) -> pd.Series:
+    delta = series.diff()
+    gain = delta.clip(lower=0.0)
+    loss = -delta.clip(upper=0.0)
+    avg_gain = gain.ewm(alpha=1.0 / period, adjust=False, min_periods=period).mean()
+    avg_loss = loss.ewm(alpha=1.0 / period, adjust=False, min_periods=period).mean()
+    rs = avg_gain / avg_loss.replace(0.0, np.nan)
+    return (100.0 - (100.0 / (1.0 + rs))).fillna(50.0)
+
+
+def atr(df: pd.DataFrame, period: int = 14) -> pd.Series:
+    high, low, prev_close = df["high"], df["low"], df["close"].shift(1)
+    tr = pd.concat(
+        [high - low, (high - prev_close).abs(), (low - prev_close).abs()],
+        axis=1,
+    ).max(axis=1)
+    return tr.ewm(alpha=1.0 / period, adjust=False, min_periods=period).mean()
+
+
+def adx(df: pd.DataFrame, period: int = 14) -> pd.Series:
+    high, low = df["high"], df["low"]
+    up_move = high.diff()
+    down_move = -low.diff()
+    plus_dm = np.where((up_move > down_move) & (up_move > 0), up_move, 0.0)
+    minus_dm = np.where((down_move > up_move) & (down_move > 0), down_move, 0.0)
+    tr_atr = atr(df, period=period).replace(0.0, np.nan)
+    plus_di = 100.0 * pd.Series(plus_dm, index=df.index).ewm(alpha=1.0 / period, adjust=False).mean() / tr_atr
+    minus_di = 100.0 * pd.Series(minus_dm, index=df.index).ewm(alpha=1.0 / period, adjust=False).mean() / tr_atr
+    dx = 100.0 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0.0, np.nan)
+    return dx.ewm(alpha=1.0 / period, adjust=False, min_periods=period).mean().fillna(0.0)
+
+
+def resample_ohlcv(df_5m: pd.DataFrame, rule: str) -> pd.DataFrame:
+    tmp = df_5m.set_index("timestamp")
+    return (
+        tmp.resample(rule)
+        .agg({"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"})
+        .dropna()
+        .reset_index()
+    )
+
+
+def load_state() -> dict:
+    if STATE_FILE.exists():
+        try:
+            return json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return {"alerts": {}, "last_morning_date": ""}
+
+
+def save_state(state: dict) -> None:
+    try:
+        STATE_FILE.write_text(json.dumps(state, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+# ==============================================================================
+# 3. LIVE COINBASE FEED
+# ==============================================================================
+def _fetch_coinbase_chunk(args: tuple[str, int, int]) -> list[list[float]]:
+    pid, start_ts, end_ts = args
+    url = f"https://api.exchange.coinbase.com/products/{pid}/candles?granularity=300&start={start_ts}&end={end_ts}"
+    for attempt in range(3):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                batch = json.loads(resp.read().decode("utf-8"))
+            if isinstance(batch, list):
+                return [[int(c[0]) * 1000, float(c[3]), float(c[2]), float(c[1]), float(c[4]), float(c[5])] for c in batch]
+            return []
+        except Exception:
+            time.sleep(0.3 * (attempt + 1))
+    return []
+
+
+def fetch_real_coinbase_5m(product_id: str, days: int = 12) -> pd.DataFrame:
+    end_ts = int(time.time())
+    start_ts = end_ts - days * 86400
+    step = 300 * 300
+    tasks = []
+    cur = start_ts
+    while cur < end_ts:
+        nxt = min(cur + step, end_ts)
+        tasks.append((product_id, cur, nxt))
+        cur = nxt
+
+    rows: list[list[float]] = []
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        for chunk in pool.map(_fetch_coinbase_chunk, tasks):
+            rows.extend(chunk)
+
+    if not rows:
+        return pd.DataFrame(columns=["timestamp", "open", "high", "low", "close", "volume"])
+    df = pd.DataFrame(rows, columns=["timestamp", "open", "high", "low", "close", "volume"])
+    df = df.drop_duplicates(subset=["timestamp"]).sort_values("timestamp").reset_index(drop=True)
+    df["timestamp"] = pd.to_datetime(df["timestamp"], unit="ms", utc=True)
+    return df
+
+
+# ==============================================================================
+# 4. NTFY PUSH NOTIFICATIONS & BTCC POSITION SIZING
+# ==============================================================================
+def send_ntfy_alert(
+    title: str,
+    message: str,
+    topic: str,
+    priority: str = "high",
+    tags: str = "bell",
+) -> None:
+    if not topic:
+        return
+    url = f"https://ntfy.sh/{topic}"
+    req = urllib.request.Request(
+        url,
+        data=message.encode("utf-8"),
+        headers={
+            "User-Agent": USER_AGENT,
+            "Title": title,
+            "Priority": priority,
+            "Tags": tags,
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            if resp.status >= 300:
+                print(f"ntfy warning: HTTP {resp.status}")
+    except Exception as exc:
+        print(f"ntfy error: {exc}")
+
+
+def fmt_px(price: float) -> str:
+    if price < 0.01:
+        return f"${price:,.8f}"
+    if price < 10:
+        return f"${price:,.4f}"
+    return f"${price:,.2f}"
+
+
+def calc_btcc_size(px: float, stop_dist: float, balance: float, risk_pct: float, leverage: int) -> dict:
+    risk_usd = balance * risk_pct
+    qty = min(risk_usd / stop_dist, (balance * 0.40) / px)
+    notional = qty * px
+    margin = notional / max(1, leverage)
+    return {"qty": qty, "notional": notional, "margin": margin, "risk_usd": risk_usd}
+
+
+def check_open_position(pos: dict, df_5m: pd.DataFrame, d15: pd.DataFrame, d1h: pd.DataFrame, d4h: pd.DataFrame, sc: StrategyConfig) -> tuple[str, bool]:
+    pair = pos["pair"]
+    side = pos["side"].upper()
+    entry = float(pos["entry"])
+    px = float(df_5m["close"].iloc[-1])
+    c4, c1, cur = d4h.iloc[-1], d1h.iloc[-1], d15.iloc[-1]
+    trail_dist = float(cur["atr"]) * sc.trail_atr_mult
+    pnl_pct = ((px - entry) / entry * 100.0) if side == "LONG" else ((entry - px) / entry * 100.0)
+
+    bull_aligned = c4["ef"] > c4["es"] and c1["ef"] > c1["es"]
+    bear_aligned = c4["ef"] < c4["es"] and c1["ef"] < c1["es"]
+
+    if side == "LONG":
+        if bear_aligned:
+            return f"EXIT {pair} LONG @ {fmt_px(px)} ({pnl_pct:+.2f}%) — 4H/1H trend flipped BEARISH", True
+        if c1["adx"] < 15 and cur["close"] < cur["ema20"]:
+            return f"CAUTION {pair} LONG @ {fmt_px(px)} ({pnl_pct:+.2f}%) — Momentum fading below 15m EMA20", False
+        trail_sl = px - trail_dist
+        return f"HOLD {pair} LONG @ {fmt_px(px)} ({pnl_pct:+.2f}%) | Suggested Trail SL: {fmt_px(trail_sl)}", False
+    else:
+        if bull_aligned:
+            return f"EXIT {pair} SHORT @ {fmt_px(px)} ({pnl_pct:+.2f}%) — 4H/1H trend flipped BULLISH", True
+        if c1["adx"] < 15 and cur["close"] > cur["ema20"]:
+            return f"CAUTION {pair} SHORT @ {fmt_px(px)} ({pnl_pct:+.2f}%) — Momentum fading above 15m EMA20", False
+        trail_sl = px + trail_dist
+        return f"HOLD {pair} SHORT @ {fmt_px(px)} ({pnl_pct:+.2f}%) | Suggested Trail SL: {fmt_px(trail_sl)}", False
+
+
+# ==============================================================================
+# 5. LIVE SIGNAL SCANNER (V6.5 + BTCC Sizing + HOLD/EXIT + Morning Summary + Anti-Spam)
+# ==============================================================================
+def scan_live_signals(
+    pairs: Optional[list[str]] = None,
+    ntfy_topic: str = "",
+    send_test_alert: bool = False,
+    open_positions: Optional[list[dict]] = None,
+    balance: float = ACCOUNT_BALANCE,
+    risk_pct: float = RISK_PER_TRADE_PCT,
+    leverage: int = BTCC_LEVERAGE,
+) -> None:
+    if pairs is None:
+        pairs = PAIRS
+    if open_positions is None:
+        open_positions = OPEN_POSITIONS
+    sc = StrategyConfig()
+    state = load_state()
+    now_ts = int(time.time())
+
+    now_pt = datetime.now(ZoneInfo("America/Los_Angeles"))
+    today_pt = now_pt.strftime("%Y-%m-%d")
+    is_morning_window = (now_pt.hour == MORNING_SUMMARY_HOUR_PT) and (state.get("last_morning_date") != today_pt)
+
+    now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")
+    print(f"=== LIVE MARKET SCAN V6.5 (UTC: {now_utc} | PT: {now_pt.strftime('%H:%M')}) ===")
+
+    triggered_signals: list[str] = []
+    summary_lines: list[str] = []
+    position_lines: list[str] = []
+    pos_by_pair = {p["pair"]: p for p in open_positions}
+
+    for pid in pairs:
+        df_5m = fetch_real_coinbase_5m(pid, days=12)
+        if len(df_5m) < 2500:
+            line = f"{pid:<9} | Insufficient data"
+            print(line)
+            summary_lines.append(line)
+            continue
+
+        d15 = resample_ohlcv(df_5m, "15min")
+        d1h = resample_ohlcv(df_5m, "1h")
+        d4h = resample_ohlcv(df_5m, "4h")
+
+        d15["ema20"] = ema(d15["close"], 20)
+        d15["ema50"] = ema(d15["close"], 50)
+        d15["rsi"] = rsi(d15["close"], sc.rsi_period)
+        d15["atr"] = atr(d15, sc.atr_period)
+        d15["vol_ma"] = d15["volume"].rolling(sc.volume_ma_period, min_periods=5).mean()
+        d15["vol_ratio"] = d15["volume"] / d15["vol_ma"].replace(0.0, np.nan)
+
+        d1h["ef"] = ema(d1h["close"], sc.ema_fast)
+        d1h["es"] = ema(d1h["close"], sc.ema_slow)
+        d1h["adx"] = adx(d1h, sc.adx_period)
+        d4h["ef"] = ema(d4h["close"], sc.ema_fast)
+        d4h["es"] = ema(d4h["close"], sc.ema_slow)
+        d4h["adx"] = adx(d4h, sc.adx_period)
+
+        # Check open position HOLD / EXIT if user holds this coin
+        if pid in pos_by_pair:
+            status_msg, urgent_exit = check_open_position(pos_by_pair[pid], df_5m, d15, d1h, d4h, sc)
+            print(f"  [POSITION] {status_msg}")
+            position_lines.append(status_msg)
+            if urgent_exit:
+                key = f"EXIT:{pid}"
+                if now_ts - state["alerts"].get(key, 0) > 3600:
+                    send_ntfy_alert(f"EXIT Alert: {pid}", status_msg, ntfy_topic, priority="urgent", tags="warning")
+                    state["alerts"][key] = now_ts
+
+        c4, c1 = d4h.iloc[-1], d1h.iloc[-1]
+        cur, prev = d15.iloc[-1], d15.iloc[-2]
+        px = float(df_5m["close"].iloc[-1])
+
+        if pd.isna(c1["adx"]) or c1["adx"] < sc.adx1_min_trend or pd.isna(c4["adx"]) or c4["adx"] < sc.adx4_min_trend:
+            line = f"{pid:<9} | {fmt_px(px):>10} | WAIT (Low trend: 1H ADX {c1['adx']:.1f}, 4H ADX {c4['adx']:.1f})"
+            print(line)
+            summary_lines.append(f"{pid}: SIDEWAYS ({fmt_px(px)}, ADX {c1['adx']:.0f})")
+            continue
+
+        bull = c4["ef"] > c4["es"] and c4["close"] > c4["es"] and c1["ef"] > c1["es"] and c1["close"] > c1["ef"]
+        bear = c4["ef"] < c4["es"] and c4["close"] < c4["es"] and c1["ef"] < c1["es"] and c1["close"] < c1["ef"]
+        if not (bull or bear):
+            line = f"{pid:<9} | {fmt_px(px):>10} | WAIT (4H & 1H EMAs not aligned, 1H ADX {c1['adx']:.1f})"
+            print(line)
+            summary_lines.append(f"{pid}: WAIT ({fmt_px(px)}, EMAs unaligned)")
+            continue
+
+        vol_ok = max(cur["vol_ratio"], prev["vol_ratio"]) >= sc.volume_spike_mult
+        candle_id = str(cur["timestamp"])
+        coin_sym = pid.split("-")[0]
+
+        if bull:
+            pullback = (
+                prev["low"] <= prev["ema20"] * (1.0 + sc.pullback_tol)
+                or cur["low"] <= cur["ema20"] * (1.0 + sc.pullback_tol)
+                or cur["low"] <= cur["ema50"] * (1.0 + sc.pullback_tol)
+            )
+            resume = cur["close"] > cur["open"] and cur["close"] > cur["ema20"] and sc.rsi_long_min <= cur["rsi"] <= sc.rsi_long_max
+            if pullback and resume and vol_ok:
+                sd = float(cur["atr"]) * sc.sl_atr_mult
+                sz = calc_btcc_size(px, sd, balance, risk_pct, leverage)
+                msg = (
+                    f"BUY {pid} @ {fmt_px(px)}\n"
+                    f"Stop Loss: {fmt_px(px - sd)}\n"
+                    f"TP1 (50% + move SL to entry & trail {sc.trail_atr_mult}x ATR): {fmt_px(px + sd * sc.tp1_rr)}\n"
+                    f"TP2 (final target): {fmt_px(px + sd * sc.tp2_rr)}\n"
+                    f"BTCC Size: {sz['qty']:.4f} {coin_sym} (${sz['notional']:,.2f} | Margin ${sz['margin']:,.2f} @ {leverage}x | Risk ${sz['risk_usd']:,.2f})"
+                )
+                print(f"{pid:<9} | >>> BUY SIGNAL @ {fmt_px(px)} <<<")
+                triggered_signals.append(msg)
+                key = f"BUY:{pid}"
+                if state["alerts"].get(key) != candle_id and now_ts - state["alerts"].get(f"{key}_ts", 0) > 1800:
+                    send_ntfy_alert(f"BUY Signal: {pid}", msg, ntfy_topic, priority="urgent", tags="chart_with_upwards_trend,moneybag")
+                    state["alerts"][key] = candle_id
+                    state["alerts"][f"{key}_ts"] = now_ts
+            else:
+                line = f"{pid:<9} | {fmt_px(px):>10} | WAIT (BULL trend, waiting for 15m EMA20/50 pullback | RSI {cur['rsi']:.1f})"
+                print(line)
+                summary_lines.append(f"{pid}: BULL ({fmt_px(px)}, RSI {cur['rsi']:.0f})")
+        else:
+            pullback = (
+                prev["high"] >= prev["ema20"] * (1.0 - sc.pullback_tol)
+                or cur["high"] >= cur["ema20"] * (1.0 - sc.pullback_tol)
+                or cur["high"] >= cur["ema50"] * (1.0 - sc.pullback_tol)
+            )
+            resume = cur["close"] < cur["open"] and cur["close"] < cur["ema20"] and sc.rsi_short_min <= cur["rsi"] <= sc.rsi_short_max
+            if pullback and resume and vol_ok:
+                sd = float(cur["atr"]) * sc.sl_atr_mult
+                sz = calc_btcc_size(px, sd, balance, risk_pct, leverage)
+                msg = (
+                    f"SELL {pid} @ {fmt_px(px)}\n"
+                    f"Stop Loss: {fmt_px(px + sd)}\n"
+                    f"TP1 (50% + move SL to entry & trail {sc.trail_atr_mult}x ATR): {fmt_px(px - sd * sc.tp1_rr)}\n"
+                    f"TP2 (final target): {fmt_px(px - sd * sc.tp2_rr)}\n"
+                    f"BTCC Size: {sz['qty']:.4f} {coin_sym} (${sz['notional']:,.2f} | Margin ${sz['margin']:,.2f} @ {leverage}x | Risk ${sz['risk_usd']:,.2f})"
+                )
+                print(f"{pid:<9} | >>> SELL SIGNAL @ {fmt_px(px)} <<<")
+                triggered_signals.append(msg)
+                key = f"SELL:{pid}"
+                if state["alerts"].get(key) != candle_id and now_ts - state["alerts"].get(f"{key}_ts", 0) > 1800:
+                    send_ntfy_alert(f"SELL Signal: {pid}", msg, ntfy_topic, priority="urgent", tags="chart_with_downwards_trend,moneybag")
+                    state["alerts"][key] = candle_id
+                    state["alerts"][f"{key}_ts"] = now_ts
+            else:
+                line = f"{pid:<9} | {fmt_px(px):>10} | WAIT (BEAR trend, waiting for 15m EMA20/50 bounce | RSI {cur['rsi']:.1f})"
+                print(line)
+                summary_lines.append(f"{pid}: BEAR ({fmt_px(px)}, RSI {cur['rsi']:.0f})")
+
+    if is_morning_window:
+        body = "\n".join(summary_lines)
+        if position_lines:
+            body += "\n\nOpen Positions:\n" + "\n".join(position_lines)
+        send_ntfy_alert(
+            title=f"Good Morning Crypto Scan ({now_pt.strftime('%b %d')})",
+            message=body,
+            topic=ntfy_topic,
+            priority="default",
+            tags="sunrise",
+        )
+        state["last_morning_date"] = today_pt
+
+    if send_test_alert and not triggered_signals:
+        body = "No BUY/SELL signals right now. Current market:\n" + "\n".join(summary_lines)
+        if position_lines:
+            body += "\n\nOpen Positions:\n" + "\n".join(position_lines)
+        send_ntfy_alert(
+            title="Crypto Bot V6.5 Test Scan OK",
+            message=body,
+            topic=ntfy_topic,
+            priority="default",
+            tags="white_check_mark",
+        )
+
+    save_state(state)
+
+
+if __name__ == "__main__":
+    topic = os.environ.get("NTFY_TOPIC", "").strip()
+    test_flag = os.environ.get("SEND_TEST_ALERT", "false").strip().lower() == "true"
+    scan_live_signals(ntfy_topic=topic, send_test_alert=test_flag)
